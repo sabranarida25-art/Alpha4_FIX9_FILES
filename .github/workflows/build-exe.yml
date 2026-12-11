@@ -1,0 +1,111 @@
+name: build-exe
+on: [workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: localagent-alpha4-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Restore and verify bundled sources
+        run: python check_project.py
+      - run: python -m pip install -r requirements.txt
+      - run: python -c "import webview, PIL.ImageGrab; print('Native window and capture imports OK')"
+      - run: python -m pip install numpy scipy pytest
+      - run: python -m pip check
+      - run: python -X utf8 test_audit.py
+      - run: python -X utf8 test_gpu_settings.py
+        env:
+          REQUIRE_BROWSER_TEST: '1'
+      - run: python -X utf8 test_gpu2_regression.py
+      - run: python -X utf8 test_moe_optimizer.py
+      - run: python -X utf8 test_searx_native.py
+      - run: python -X utf8 test_hybrid_search.py
+        env:
+          REQUIRE_VENDOR_TESTS: '1'
+      - run: python prepare_searx.py
+      - name: Test native SearXNG before packaging
+        timeout-minutes: 5
+        run: python -X utf8 searx_smoke.py
+      - run: python -X utf8 test_audio.py
+      - run: python -X utf8 test_speech_output.py
+      - run: python prepare_audio.py
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build patched Vulkan from pinned source (no legacy engine download)
+        timeout-minutes: 100
+        run: python prepare_engines.py
+      - run: python -X utf8 test_engine_bundle.py
+      - run: python -X utf8 selftest.py
+      - run: python -X utf8 test_web_bridge.py
+      - run: python -X utf8 test_multiagent.py
+      - run: python -X utf8 test_agent_flags.py
+      - run: python -X utf8 test_desktop_control.py
+      - run: python -X utf8 test_autonomy.py
+      - run: python -X utf8 test_fast_search.py
+      - run: python -X utf8 test_multi_search.py
+      - run: python -X utf8 test_intelligent.py
+      - run: python -X utf8 test_search_repair.py
+      - run: python -X utf8 test_browser_consent.py
+      - run: python -X utf8 test_browser_guard.py
+      - run: python -X utf8 test_sequential.py
+      - run: python -X utf8 test_model_status.py
+      - run: python -X utf8 test_model_router.py
+      - run: python -X utf8 test_reasoning.py
+      - run: python -X utf8 test_visual_research.py
+      - run: python -X utf8 test_collab.py
+        env:
+          REQUIRE_BROWSER_TEST: '1'
+      - run: python -m pytest -q test_browser_lifecycle.py
+        env:
+          REQUIRE_BROWSER_TEST: '1'
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name LocalAgent --collect-all ddgs --collect-all primp --collect-all httpx --collect-all trafilatura --collect-all courlan --collect-all htmldate --collect-all playwright --collect-all tkinterdnd2 --collect-all certifi --collect-all truststore --collect-all psutil --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import PIL.ImageGrab --collect-all pyautogui --collect-all pywinauto --collect-all comtypes --collect-all sounddevice --collect-all _sounddevice_data --noupx --add-data "searx_bundle;searx_bundle" --add-data "vendor/third_party_licenses;third_party_licenses" --add-data "engine_bundle;engine_bundle" --add-data "audio_bundle;audio_bundle" --add-data "local-agent-pro.html;." --add-data "mathjax-tex-svg.js;." --add-data "MATHJAX-LICENSE.txt;." --hidden-import pypdf --hidden-import docx --hidden-import openpyxl app.py
+      - name: Test SearXNG inside compiled EXE
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          Remove-Item searx-smoke.json -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist/LocalAgent.exe" -ArgumentList "--selftest-searx", "searx-smoke.json" -WorkingDirectory $PWD.Path -Wait -PassThru
+          if (Test-Path searx-smoke.json) { Get-Content searx-smoke.json -Raw }
+          if ($p.ExitCode -ne 0 -or !(Test-Path searx-smoke.json)) { throw "Compiled SearXNG test failed" }
+          if (!(Get-Content searx-smoke.json -Raw | ConvertFrom-Json).ok) { throw "Native smoke failed" }
+      - name: Test patched engine inside compiled EXE
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          Remove-Item engine-smoke.json -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist/LocalAgent.exe" -ArgumentList "--selftest-engine", "engine-smoke.json" -WorkingDirectory $PWD.Path -Wait -PassThru
+          if (Test-Path engine-smoke.json) { Get-Content engine-smoke.json -Raw }
+          if ($p.ExitCode -ne 0 -or !(Test-Path engine-smoke.json)) { throw "Packaged engine smoke failed" }
+          if (!(Get-Content engine-smoke.json -Raw | ConvertFrom-Json).ok) { throw "Engine smoke failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalAgent
+          path: |
+            dist/LocalAgent.exe
+            searx-smoke.json
+            searx-native-smoke.json
+            engine-smoke.json
+          if-no-files-found: error
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: R10-diagnostics
+          path: |
+            searx-native-smoke.json
+            engine-smoke.json
+            searx-smoke.json
+          if-no-files-found: ignore
